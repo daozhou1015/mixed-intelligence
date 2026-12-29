@@ -277,6 +277,12 @@ class DriveBehaviorConditioned(nn.Module):
         self.partner_encoder = encoder(self.partner_features)
         self.road_encoder = encoder(self.road_features_after_onehot)
         self.condition_encoder = encoder(self.condition_dim)
+        self.partner_film = None
+        if getattr(env, "behavior_coverage", False):
+            # Start with the identity, then modulate once per Traffic vehicle.
+            self.partner_film = nn.Linear(input_size, 2 * input_size)
+            nn.init.zeros_(self.partner_film.weight)
+            nn.init.zeros_(self.partner_film.bias)
         self.shared_embedding = nn.Sequential(
             nn.GELU(),
             pufferlib.pytorch.layer_init(nn.Linear(4 * input_size, hidden_size)),
@@ -346,6 +352,9 @@ class DriveBehaviorConditioned(nn.Module):
         partner_features, _ = self.partner_encoder(partner_objects).max(dim=1)
         road_features, _ = self.road_encoder(road_objects).max(dim=1)
         condition_features = self.condition_encoder(condition)
+        if self.partner_film is not None:
+            scale, bias = (0.2 * self.partner_film(condition_features).tanh()).chunk(2, dim=-1)
+            partner_features = (1 + scale) * partner_features + bias
         features = torch.cat(
             [ego_features, road_features, partner_features, condition_features], dim=1
         )

@@ -145,3 +145,106 @@ def anchored_population_ppo_loss(policy, component, old_logprob, advantage, clip
     loss = -torch.minimum(ratio * advantage,
                           ratio.clamp(1 - clip_coef, 1 + clip_coef) * advantage).mean()
     return loss, ratio
+
+
+# Scores run from least to most cautious. Unresolved events occupy bin 3.
+FAMILIES = (
+    ("follow", ("short", "medium", "long"), (0.0, 0.5, 1.0)),
+    ("brake", ("early", "normal", "late"), (1.0, 0.5, 0.0)),
+    ("yield", ("yielded", "first"), (1.0, 0.0)),
+)
+
+
+class BehaviorCoverage:
+    def __init__(self, weight=0.1, ema=0.05, min_pairs=32, stable_blocks=3):
+        self.weight = float(weight)
+        self.ema = float(ema)
+        self.min_pairs = int(min_pairs)
+        self.stable_blocks = int(stable_blocks)
+        if not (0 <= self.weight <= 1 and 0 < self.ema <= 1 and self.min_pairs > 0 and self.stable_blocks > 0):
+            raise ValueError("Invalid behavior coverage settings")
+        self.probs = [np.full(len(labels), 1 / len(labels)) for _, labels, _ in FAMILIES]
+        self.pending = np.zeros((3, 4, 3, 4), dtype=np.int64)
+        self.streak = np.zeros(3, dtype=np.int64)
+        self.delta = np.zeros(3)
+        self.age = np.zeros(3, dtype=np.int64)
+        self.metrics = {}
+
+    def state_dict(self):
+        return {
+            "probs": [p.tolist() for p in self.probs],
+            **{name: getattr(self, name).tolist() for name in ("pending", "streak", "delta", "age")},
+        }
+
+    def load_state_dict(self, state):
+        for p, saved in zip(self.probs, state["probs"], strict=True):
+            p[:] = saved
+        for name in ("pending", "streak", "delta", "age"):
+            getattr(self, name)[:] = state[name]
+
+    def _update_gate(self, k, counts, scores):
+        # Compare low and high caution within common initial speed and gap or arrival-order strata.
+        self.pending[k] += counts
+        self.age[k] += 1
+        bins = self.pending[k, :, :, :len(scores)]
+        n = bins.sum(-1)
+        matched = np.minimum(n[:, 0], n[:, 2])
+        if matched.sum() >= self.min_pairs:
+            means = (bins @ scores) / np.maximum(n, 1)
+            self.delta[k] = np.average(means[:, 2] - means[:, 0], weights=matched)
+            self.streak[k] = self.streak[k] + 1 if self.delta[k] >= 0.05 else 0
+        elif self.age[k] < 16:
+            return
+        else:
+            # Stop using stale gate evidence if the behavior no longer has common support.
+            self.delta[k] = 0.0
+            self.streak[k] = 0
+        self.pending[k].fill(0)
+        self.age[k] = 0
+
+    def feedback(self, records):
+        """Score from previous batches, then refresh the reference using this batch."""
+        hist = np.stack([r["behavior_counts"] for r in records])
+        if hist.shape != (len(records), 3, 4, 3, 4) or (hist < 0).any():
+            raise ValueError("Invalid per-map behavior counts")
+        bonus = np.zeros(len(records))
+        metrics = {}
+        for k, (name, labels, scores) in enumerate(FAMILIES):
+            p = self.probs[k]
+            events = hist[:, k].sum(axis=(1, 2))
+            valid = events[:, :len(labels)]
+            n = valid.sum(axis=1)
+            opportunities = events.sum(axis=1)
+            gate = np.clip((self.streak[k] - self.stable_blocks + 1) / 3, 0, 1)
+            weights = np.clip(np.log((1 / len(p) + 0.01) / (p + 0.01)), -1, 1)
+            reliability = np.minimum(n / 3, 1) * n / np.maximum(1, opportunities)
+            bonus += gate * reliability * (valid @ weights) / np.maximum(n, 1) / len(FAMILIES)
+
+            pooled = hist[:, k].sum(0)
+            self._update_gate(k, pooled, scores)
+            if n.sum():
+                p += self.ema * (valid.sum(0) / n.sum() - p)
+            prefix = "coverage/" + name + "_"
+            metrics[prefix + "gate"] = float(gate)
+            metrics[prefix + "caution_gap"] = float(self.delta[k])
+            metrics[prefix + "valid"] = int(n.sum())
+            metrics[prefix + "unresolved"] = int((opportunities - n).sum())
+            metrics[prefix + "entropy"] = float(-p @ np.log(p.clip(1e-12)) / np.log(len(p)))
+            for label, prob in zip(labels, p, strict=True):
+                metrics[prefix + label] = float(prob)
+            for group, row in zip(("low", "mid", "high"), pooled.sum(0), strict=True):
+                bins = row[:len(labels)]
+                metrics[prefix + group + "_n"] = int(bins.sum())
+                metrics[prefix + group + "_score"] = float(bins @ scores / max(1, bins.sum()))
+
+        bonus = self.weight * (bonus - bonus.mean())
+        metrics["coverage/bonus_std"] = float(bonus.std())
+        residual = (
+            np.asarray([r["latent"] for r in records]) - np.asarray([r["old_mean"] for r in records])
+        ) / np.asarray([r["old_std"] for r in records])[:, None]
+        corr = (residual.T @ bonus / len(bonus)) / np.maximum(residual.std(0) * bonus.std(), 1e-12)
+        metrics["coverage/latent_corr_max"] = float(np.abs(corr).max())
+        metrics["coverage/caution_mean_corr"] = float(corr[3])
+        metrics["coverage/caution_dispersion_corr"] = float(corr[9])
+        self.metrics = metrics
+        return bonus.astype(np.float32)

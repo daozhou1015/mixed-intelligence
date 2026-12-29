@@ -226,6 +226,7 @@ struct Log {
 
 typedef struct Entity Entity;
 struct Entity {
+    int coverage_slot;  // Stable active slot within a controlled-only map.
     int scenario_id;
     int type;
     int id;
@@ -379,7 +380,10 @@ struct GridMap {
     GridMapEntity **neighbor_cache_entities; // preallocated array to hold neighbor entities
 };
 
+typedef struct CoverageAgent CoverageAgent;
 struct Drive {
+    CoverageAgent *coverage;
+    int coverage_collect;
     Client *client;
     float *observations;
     float *actions;
@@ -1835,7 +1839,181 @@ void init_goal_positions(Drive *env) {
     }
 }
 
+// Online traffic descriptors for the 10 Hz, GOAL_REMOVE, two-policy configuration.
+// All partner references are active slots in one map. No trajectory lookahead.
+enum { BC_FOLLOW, BC_BRAKE, BC_YIELD, BC_INVALID = 3, BC_COUNT = 3*4*3*4 };
+
+typedef struct {
+    int slot;
+    float gap, speed, x, y;
+} CoverageLead;
+
+typedef struct {
+    int slot;
+    float x, y, hx, hy, ox, oy, speed;
+    int context, first, slowed, finished;
+} CoverageCrossing;
+
+struct CoverageAgent {
+    float speed, spent;
+    CoverageLead lead;
+    CoverageCrossing crossing;
+    // One buffered following segment per traffic vehicle, ordered at completion.
+    int frames, leader, context, braking, brake_start, response, prebrake;
+    float headway[TRAJECTORY_LENGTH], lead_speed[6];
+};
+
+static inline void coverage_begin(CoverageAgent *a, float speed) {
+    a->speed = speed;
+    a->lead.slot = -1;
+}
+
+static inline void coverage_partner(Drive *env, CoverageAgent *a, Entity *ego, Entity *other,
+                                    float x, float y, float cos_h, float sin_h, float v) {
+    if (a->speed < 2.0f || other->type != VEHICLE) return;
+    // Undo the collision-box shrink to measure physical, bumper-to-bumper gaps.
+    float scale = env->collision_shrink > 0 && env->collision_shrink < 1
+        ? 1.0f / env->collision_shrink : 1.0f;
+    int slot = other->coverage_slot;
+    if (cos_h > 0.9f && x > 0 && fabsf(y) < 0.5f * scale * (ego->width + other->width)) {
+        if (a->lead.slot < 0 || x < a->lead.x) {
+            float gap = x - 0.5f * scale * (ego->length + other->length);
+            a->lead = (CoverageLead){slot, gap, v, x, y};
+        }
+        return;
+    }
+    CoverageCrossing *c = &a->crossing;
+    if (!env->coverage_collect || c->slot || c->finished || v < 2 || fabsf(sin_h) < 0.5f ||
+        env->policy_log_ids[slot] != 0) return;
+    // Intersection of two constant-heading rays in ego coordinates.
+    float d = -y / sin_h;
+    float along = x + d * cos_h;
+    float t = along / a->speed, u = d / v;
+    if (t < 0.5f || u < 0.5f || t > 3 || u > 3 || fabsf(t-u) > 1) return;
+    c->slot = slot + 1;
+    c->x = ego->x + along * ego->heading_x;
+    c->y = ego->y + along * ego->heading_y;
+    c->hx = ego->heading_x;
+    c->hy = ego->heading_y;
+    c->ox = other->heading_x;
+    c->oy = other->heading_y;
+    c->speed = a->speed;
+    c->context = 2 * (a->speed >= 8) + (t > u);
+}
+
+static inline float coverage_cost(CoverageAgent *a, const float *condition, float dt) {
+    CoverageLead l = a->lead;
+    if (l.slot < 0 || l.x*l.x + l.y*l.y > condition[4]*condition[4] ||
+        fabsf(atan2f(l.y, l.x)) > condition[5] * (float)M_PI / 360.0f) return 0;
+    float s = condition[3], desired = 2 + a->speed * (0.8f + 1.6f*s);
+    float gap = fmaxf(0, l.gap), closing = a->speed - l.speed;
+    float follow = fmaxf(0, 1 - gap / desired);
+    float risk = closing > 0.5f ? fmaxf(0, 1 - gap / (closing * (1 + 2*s))) : 0;
+    float cost = dt * (0.05f*follow*follow + 0.10f*risk*risk);
+    cost = fminf(cost, fmaxf(0, 0.15f - a->spent));
+    a->spent += cost;
+    return cost;
+}
+
+// counts[family, initial context, caution tercile, outcome or unresolved]
+static inline void coverage_count(int32_t *counts, int family, int context, int outcome) {
+    counts[(family*4 + context)*3*4 + outcome]++;
+}
+
+static inline Entity *coverage_entity(Drive *env, int slot) {
+    return &env->entities[env->active_agent_indices[slot]];
+}
+
+static inline void coverage_finish_follow(CoverageAgent *a, int32_t *counts, int failed) {
+    int n = a->frames;
+    if (n >= 6) {
+        int bin = BC_INVALID;
+        if (!failed) {
+            for (int i = 1; i < n; i++) {
+                float h = a->headway[i];
+                int j = i;
+                while (j && a->headway[j-1] > h) {
+                    a->headway[j] = a->headway[j-1];
+                    j--;
+                }
+                a->headway[j] = h;
+            }
+            float median = 0.5f * (a->headway[(n-1)/2] + a->headway[n/2]);
+            bin = median < 1.2f ? 0 : median < 2.0f ? 1 : 2;
+        }
+        coverage_count(counts, BC_FOLLOW, a->context, bin);
+    }
+    if (a->brake_start) {
+        int bin = failed || a->prebrake || !a->response ? BC_INVALID : a->response - 1;
+        coverage_count(counts, BC_BRAKE, a->context, bin);
+    }
+    a->frames = 0;
+    a->braking = a->brake_start = a->response = a->prebrake = 0;
+}
+
+static inline void coverage_follow(Drive *env, CoverageAgent *a, Entity *ego,
+                                   int32_t *counts, int end) {
+    CoverageLead l = a->lead;
+    int eligible = !ego->removed && !ego->stopped && l.slot >= 0 && env->policy_log_ids[l.slot] == 0;
+    if (a->frames && (!eligible || a->leader != l.slot || a->frames == TRAJECTORY_LENGTH)) {
+        Entity *old = coverage_entity(env, a->leader);
+        coverage_finish_follow(a, counts, ego->collision_state || old->collision_state);
+    }
+    if (!eligible) return;
+    int n = a->frames++;
+    if (!n) {
+        a->leader = l.slot;
+        a->context = 2 * (a->speed >= 8) + (l.gap >= 12);
+    }
+    a->headway[n] = fmaxf(0, l.gap) / a->speed;
+    a->lead_speed[n % 6] = l.speed;
+    a->braking = ego->a_long <= -1 ? a->braking + 1 : 0;
+    // t0 = first confirmation of a 1 m/s lead speed drop over 0.5 s.
+    if (!a->brake_start && n >= 5 && a->lead_speed[(n-5)%6] - l.speed >= 1 &&
+        a->speed > l.speed + 0.5f) {
+        a->brake_start = n;
+        a->prebrake = a->braking > 1;
+    }
+    if (a->brake_start && !a->response) {
+        int delay = n - a->brake_start;
+        if (a->braking >= 4) a->response = delay - 3 <= 5 ? 1 : 2;
+        else if (delay >= 15 && (!a->braking || delay - a->braking + 1 > 15))
+            a->response = 3;
+    }
+    if (end) coverage_finish_follow(a, counts, ego->collision_state != 0);
+}
+
+static inline void coverage_crossing(Drive *env, CoverageAgent *a, Entity *ego,
+                                     int32_t *counts, int end) {
+    CoverageCrossing *c = &a->crossing;
+    if (!c->slot || c->finished) return;
+    Entity *other = coverage_entity(env, c->slot - 1);
+    int bin = BC_INVALID;
+    if (!ego->removed && !other->removed && !ego->collision_state && !other->collision_state) {
+        float dx = ego->x - c->x, dy = ego->y - c->y;
+        float ox = other->x - c->x, oy = other->y - c->y;
+        float d = dx*c->hx + dy*c->hy, o = ox*c->ox + oy*c->oy;
+        if (d < 0 && a->speed <= c->speed - 1) c->slowed = 1;
+        // A turn away from the estimated conflict point is not a successful pass.
+        if (fabsf(dx*c->hy - dy*c->hx) <= 2 && fabsf(ox*c->oy - oy*c->ox) <= 2) {
+            if (!c->first) {
+                if (d > 0 && o < 0) c->first = 1;
+                else if (o > 0 && d < 0) c->first = 2;
+            }
+            float scale = env->collision_shrink > 0 && env->collision_shrink < 1
+                ? 1.0f / env->collision_shrink : 1.0f;
+            if (d > 0.5f * ego->length * scale && o > 0.5f * other->length * scale) {
+                if (c->first == 1) bin = 1;
+                else if (c->first == 2 && c->slowed) bin = 0;
+            } else if (!end) return;
+        }
+    }
+    coverage_count(counts, BC_YIELD, c->context, bin);
+    c->finished = 1;
+}
+
 void init(Drive *env) {
+    env->coverage = NULL;
     env->human_agent_idx = 0;
     env->timestep = 0;
     if (env->max_obs_partners <= 0) env->max_obs_partners = MAX_OBS_PARTNERS;
@@ -1865,6 +2043,7 @@ void init(Drive *env) {
 }
 
 void c_close(Drive *env) {
+    free(env->coverage);
     for (int i = 0; i < env->num_entities; i++) {
         free_entity(&env->entities[i]);
     }
@@ -2328,6 +2507,10 @@ void compute_observations(Drive *env) {
 
         // Write the closest max_obs_partners into observation
         int cars_seen = 0;
+        CoverageAgent *tracker = env->coverage && env->policy_log_ids &&
+            env->policy_log_ids[i] == 1 && !ego_entity->removed && env->timestep > env->init_steps
+            ? &env->coverage[i] : NULL;
+        if (tracker) coverage_begin(tracker, signed_speed);
         int limit = (num_candidates < env->max_obs_partners) ? num_candidates : env->max_obs_partners;
         for (int c = 0; c < limit; c++) {
             Entity *other_entity = &env->entities[candidates[c].index];
@@ -2353,6 +2536,10 @@ void compute_observations(Drive *env) {
                 other_entity->vx * other_entity->heading_x + other_entity->vy * other_entity->heading_y;
             float other_signed_speed = copysignf(other_speed_magnitude, other_v_dot_heading);
             obs[obs_idx + 6] = other_signed_speed / MAX_SPEED;
+            if (tracker) {
+                coverage_partner(env, tracker, ego_entity, other_entity, rel_x, rel_y,
+                                 rel_heading_x, rel_heading_y, other_signed_speed);
+            }
             obs[obs_idx + 7] = (float)other_entity->type;
             cars_seen++;
             obs_idx += PARTNER_FEATURES;
@@ -3008,6 +3195,10 @@ static inline void sample_agent_creward(Drive *env, int agent_idx) {
 }
 
 void c_reset(Drive *env) {
+    if (env->coverage) {
+        memset(env->coverage, 0, env->active_agent_count * sizeof(CoverageAgent));
+        env->coverage_collect = 1;
+    }
     env->timestep = env->init_steps;
     // TODO: check if this is correct here
     // memset(env->terminals, 0, env->active_agent_count * sizeof(unsigned char));
@@ -3869,6 +4060,7 @@ void c_step(Drive *env) {
     if (env->timestep == env->episode_length || (!originals_remaining && env->termination_mode == 1)) {
         add_log(env);
         c_reset(env);
+        env->coverage_collect = 0;  // Automatic reset, outside the first cohort.
         return;
     }
 

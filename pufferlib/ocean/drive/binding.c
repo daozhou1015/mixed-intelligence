@@ -28,6 +28,7 @@ static PyObject* vec_get_agent_log(PyObject* self, PyObject* args);
 static PyObject* vec_set_policy_log_ids(PyObject* self, PyObject* args);
 static PyObject* vec_get_policy_logs(PyObject* self, PyObject* args);
 static PyObject* vec_add_reward_adjustments(PyObject* self, PyObject* args);
+static PyObject* vec_coverage_step(PyObject* self, PyObject* args);
 static PyObject* vec_set_movement_mode(PyObject* self, PyObject* args);
 static PyObject* vec_set_idm_proposals(PyObject* self, PyObject* args);
 static PyObject* vec_set_idm_target_velocity(PyObject* self, PyObject* args);
@@ -51,6 +52,7 @@ static PyObject* compute_obs_external(PyObject* self, PyObject* args);
     {"vec_set_policy_log_ids", vec_set_policy_log_ids, METH_VARARGS, "Set stable policy ids used for per-policy logs"}, \
     {"vec_get_policy_logs", vec_get_policy_logs, METH_VARARGS, "Get and reset per-policy logs"}, \
     {"vec_add_reward_adjustments", vec_add_reward_adjustments, METH_VARARGS, "Add Python reward shaping to episode logs"}, \
+    {"vec_coverage_step", vec_coverage_step, METH_VARARGS, "Read traffic costs and accumulate first-episode counts"}, \
     {"vec_set_movement_mode", vec_set_movement_mode, METH_VARARGS, "Set movement mode for agents (0=dynamics, 1=IDM)"}, \
     {"vec_set_idm_proposals", vec_set_idm_proposals, METH_VARARGS, "Set IDM mode with per-env velocity and lateral offset"}, \
     {"vec_set_idm_target_velocity", vec_set_idm_target_velocity, METH_VARARGS, "Set IDM target velocity for given agents"}, \
@@ -835,6 +837,23 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     env->init_steps = init_steps;
     env->timestep = init_steps;
     init(env);
+    if (kwargs && PyDict_GetItemString(kwargs, "behavior_coverage") &&
+        unpack(kwargs, "behavior_coverage")) {
+        if (env->static_agent_count || env->active_agent_count != max_agents ||
+            env->goal_behavior != GOAL_REMOVE || fabsf(env->dt - 0.1f) > 1e-6f ||
+            env->episode_length > TRAJECTORY_LENGTH || env->init_steps != 0) {
+            PyErr_SetString(PyExc_ValueError, "Coverage needs controlled-only maps, GOAL_REMOVE, 10 Hz and <=91 steps");
+            return -1;
+        }
+        env->coverage = calloc(max_agents, sizeof(CoverageAgent));
+        if (!env->coverage) {
+            PyErr_NoMemory();
+            return -1;
+        }
+        for (int i = 0; i < max_agents; i++) {
+            coverage_entity(env, i)->coverage_slot = i;
+        }
+    }
     return 0;
 }
 
@@ -1835,6 +1854,50 @@ static PyObject* vec_set_policy_log_ids(PyObject* self, PyObject* args) {
         offset += env->active_agent_count;
     }
     Py_DECREF(ids);
+    Py_RETURN_NONE;
+}
+
+static PyObject* vec_coverage_step(PyObject* self, PyObject* args) {
+    PyObject *handle;
+    int window_end;
+    PyArrayObject *conditions, *costs, *counts;
+    if (!PyArg_ParseTuple(args, "OO!O!O!p", &handle, &PyArray_Type, &conditions,
+                          &PyArray_Type, &costs, &PyArray_Type, &counts, &window_end)) return NULL;
+    VecEnv *vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+    if (!PyArray_ISCARRAY_RO(conditions) || PyArray_TYPE(conditions) != NPY_FLOAT32 ||
+        !PyArray_ISCARRAY(costs) || PyArray_TYPE(costs) != NPY_FLOAT32 ||
+        !PyArray_ISCARRAY(counts) || PyArray_TYPE(counts) != NPY_INT32 ||
+        PyArray_SIZE(counts) != (npy_intp)vec->num_envs * BC_COUNT ||
+        PyArray_SIZE(conditions) != 6 * PyArray_SIZE(costs)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid traffic coverage buffers");
+        return NULL;
+    }
+    float *cost = PyArray_DATA(costs);
+    const float *condition = PyArray_DATA(conditions);
+    int32_t *hist = PyArray_DATA(counts);
+    npy_intp off = 0;
+    for (int m = 0; m < vec->num_envs; m++) {
+        Drive *env = vec->envs[m];
+        if (!env->coverage || !env->policy_log_ids || off + env->active_agent_count > PyArray_SIZE(costs)) {
+            PyErr_SetString(PyExc_ValueError, "Coverage buffers do not match controlled slots");
+            return NULL;
+        }
+        for (int i = 0; i < env->active_agent_count; i++, off++) {
+            cost[off] = 0;
+            if (env->policy_log_ids[i] != 1 || env->timestep == env->init_steps) continue;
+            Entity *ego = coverage_entity(env, i);
+            CoverageAgent *a = &env->coverage[i];
+            const float *c = condition + 6 * off;
+            if (!ego->removed) cost[off] = coverage_cost(a, c, env->dt);
+            if (!env->coverage_collect) continue;
+            int group = c[3] < 1.0f/3 ? 0 : c[3] < 2.0f/3 ? 1 : 2;
+            int32_t *dest = hist + m * BC_COUNT + group * 4;
+            int end = window_end || env->terminals[i] || env->truncations[i];
+            coverage_follow(env, a, ego, dest, end);
+            coverage_crossing(env, a, ego, dest, end);
+        }
+    }
     Py_RETURN_NONE;
 }
 
