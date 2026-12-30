@@ -29,7 +29,6 @@ def _sample_reproducible_seed():
 
 
 class Drive(pufferlib.PufferEnv):
-    behavior_coverage = False
     # Ordered list of reward components written into `self.reward_components`
     # per-step by the C env. Index order must match the RC_* enum in drive.h.
     REWARD_COMPONENT_NAMES = (
@@ -118,7 +117,6 @@ class Drive(pufferlib.PufferEnv):
         population_rho_min=0.02,
         population_rho_max=0.5,
         population_std_start=0.5,
-        behavior_coverage=False,
         creward_deterministic=False,  # Eval-only: use fixed ego/traffic creward profiles
         emit_jerk_ego_obs=False,  # Force 10-dim jerk ego obs layout even in classic dynamics
         ego_entity_idx=-1,   # Eval-only: entity index of the ego for creward_ego dispatch.
@@ -227,19 +225,6 @@ class Drive(pufferlib.PufferEnv):
         )
         if self.population_adversary and not self.behavior_conditioning:
             raise ValueError("population_adversary requires behavior_conditioning=True")
-        self.behavior_coverage = self._as_bool(behavior_coverage)
-        if self.behavior_coverage:
-            if not hasattr(binding, "vec_coverage_step"):
-                raise RuntimeError("Rebuild the Drive binding for behavior coverage")
-            if (
-                not self.population_adversary or self.population_reward_mode != "first_episode"
-                or self.behavior_conditioned_policy_id != 1 or self.policy_log_count != 2
-                or not self.policy_log_ids or self.goal_behavior != 3
-                or self.mix_traffic or self.idm_others or init_mode != "create_only_controlled"
-                or control_mode != "control_vehicles" or self.reward_conditioning
-                or include_global_state or dynamics_model != "classic" or self.placeholder_agents
-            ):
-                raise ValueError("Behavior coverage requires two live vehicle policies, GOAL_REMOVE and first_episode")
 
         # Deterministic creward (eval): when enabled, C copies creward_ego into the
         # ego agent and cycles through creward_traffic[] by entity index for
@@ -462,7 +447,6 @@ class Drive(pufferlib.PufferEnv):
                 reward_jerk_legacy=self.reward_jerk_legacy,
                 reward_conditioning=self.reward_conditioning,
                 behavior_conditioning=int(self.behavior_conditioning),
-                behavior_coverage=int(self.behavior_coverage),
                 reward_timestep=self.reward_timestep,
                 reward_goal=reward_goal,
                 reward_goal_post_respawn=reward_goal_post_respawn,
@@ -560,10 +544,6 @@ class Drive(pufferlib.PufferEnv):
         self._population_policy_std[...] = float(std)
 
     def _initialize_population_window(self):
-        if self.behavior_coverage:
-            # [map, family, context, caution tercile, outcome or unresolved]
-            self._coverage_counts = np.zeros((self.num_envs, 3, 4, 3, 4), dtype=np.int32)
-            self._coverage_cost = np.zeros(self.num_agents, dtype=np.float32)
         self._population_latent = np.zeros((self.num_envs, 12), dtype=np.float32)
         self._population_old_mean = np.zeros((self.num_envs, 12), dtype=np.float32)
         self._population_sampled_std = np.zeros(self.num_envs, dtype=np.float32)
@@ -585,8 +565,6 @@ class Drive(pufferlib.PufferEnv):
         self._population_bootstrap_total = np.zeros(self.num_envs, dtype=np.float32)
 
     def _reset_population_tracking(self):
-        if self.behavior_coverage:
-            self._coverage_counts.fill(0)
         if not self.population_adversary:
             return
         self._population_window_score[:] = 0.0
@@ -713,7 +691,6 @@ class Drive(pufferlib.PufferEnv):
                 "advantage": float(self._population_window_score[i]),
                 "episode_count": int(self._population_episode_count[i]),
                 "bootstrap_correction": float(self._population_bootstrap_total[i]),
-                **({"behavior_counts": self._coverage_counts[i].copy()} if self.behavior_coverage else {}),
             }
             for i in range(self.num_envs)
             if self._population_episode_count[i] > 0
@@ -745,8 +722,7 @@ class Drive(pufferlib.PufferEnv):
                 radius_offset = 0.0 if self.behavior_radius_sampling == "discrete_caps" else 20.0
                 radius_scale = (self.behavior_radius_max if self.behavior_radius_sampling == "discrete_caps"
                                 else self.behavior_radius_max - radius_offset)
-                fourth_scale = 1.0 if self.behavior_coverage else 0.5
-                scale = np.asarray((3.0, 3.0, 2.0, fourth_scale, radius_scale,
+                scale = np.asarray((3.0, 3.0, 2.0, 0.5, radius_scale,
                                     self.behavior_view_angle_max), dtype=np.float32)
                 offset = np.asarray((0.0, 0.0, 0.0, 0.0, radius_offset, 0.0), dtype=np.float32)
                 samples[:] = offset + scale * unit
@@ -788,7 +764,7 @@ class Drive(pufferlib.PufferEnv):
         normalized[:, 0] = 2.0 * values[:, 0] / 3.0 - 1.0
         normalized[:, 1] = 2.0 * values[:, 1] / 3.0 - 1.0
         normalized[:, 2] = values[:, 2] - 1.0
-        normalized[:, 3] = (2.0 if self.behavior_coverage else 4.0) * values[:, 3] - 1.0
+        normalized[:, 3] = 4.0 * values[:, 3] - 1.0
         if self.behavior_radius_sampling == "discrete_caps":
             normalized[:, 4] = 2.0 * values[:, 4] / self.behavior_radius_max - 1.0
         else:
@@ -797,7 +773,7 @@ class Drive(pufferlib.PufferEnv):
         tail_start = self.num_obs - self.behavior_condition_features
         self.observations[:, tail_start:tail_start + self.behavior_condition_features] = normalized
 
-    def _shape_behavior_rewards(self, window_end=False):
+    def _shape_behavior_rewards(self):
         if not self.behavior_conditioning:
             return
         mask = self._conditioned_agent_mask()
@@ -811,18 +787,9 @@ class Drive(pufferlib.PufferEnv):
         post_respawn = goal_event & np.isclose(
             components[:, 2], self.reward_goal_post_respawn, atol=1e-6
         )
-        desired_goal = (
-            condition[:, 2] if self.behavior_coverage else np.where(post_respawn, condition[:, 3], condition[:, 2])
-        )
+        desired_goal = np.where(post_respawn, condition[:, 3], condition[:, 2])
         goal_delta = np.where(goal_event, desired_goal - components[:, 2], 0.0)
         adjustment = collision_delta + offroad_delta + goal_delta
-        if self.behavior_coverage:
-            binding.vec_coverage_step(
-                self.c_envs, condition, self._coverage_cost, self._coverage_counts, bool(window_end)
-            )
-            # Only apply this transformation to the Traffic rows below.
-            base = self.rewards + adjustment
-            adjustment = base / (1.0 + np.abs(base)) - self._coverage_cost - self.rewards
         self.rewards[mask] += adjustment[mask]
         components[mask, 0] += collision_delta[mask]
         components[mask, 1] += offroad_delta[mask]
@@ -865,7 +832,7 @@ class Drive(pufferlib.PufferEnv):
         self._initialize_population_window()
         env_ids = []
         if seed is None:
-            seed = _sample_reproducible_seed() if self.behavior_coverage else int(np.random.randint(0, 2**32 - 1))
+            seed = int(np.random.randint(0, 2**32 - 1))
         for i in range(num_envs):
             cur = agent_offsets[i]
             nxt = agent_offsets[i + 1]
@@ -893,7 +860,6 @@ class Drive(pufferlib.PufferEnv):
                 reward_jerk_legacy=self.reward_jerk_legacy,
                 reward_conditioning=self.reward_conditioning,
                 behavior_conditioning=int(self.behavior_conditioning),
-                behavior_coverage=int(self.behavior_coverage),
                 reward_timestep=self.reward_timestep,
                 reward_goal=self.reward_goal,
                 reward_goal_post_respawn=self.reward_goal_post_respawn,
@@ -960,12 +926,12 @@ class Drive(pufferlib.PufferEnv):
             self._population_begin_step()
             binding.vec_step(self.c_envs) # truncations and terminals get set in here as well.
             self.tick += 1
+            self._shape_behavior_rewards()
             at_window_boundary = (
                 self.tick > 0
                 and self.resample_frequency > 0
                 and self.tick % self.resample_frequency == 0
             )
-            self._shape_behavior_rewards(at_window_boundary)
             if self.population_adversary and at_window_boundary:
                 self.truncations[:] = 1.0
             done = (self.terminals > 0) | (self.truncations > 0)

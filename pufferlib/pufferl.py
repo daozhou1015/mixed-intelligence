@@ -60,7 +60,6 @@ from pufferlib.policy_sampling import (
     resolve_policy_update_steps,
 )
 from pufferlib.population_adversary import (
-    BehaviorCoverage,
     GaussianPopulationPolicy,
     cosine_exploration_std,
     latent_to_beta,
@@ -462,17 +461,6 @@ class PuffeRL:
         monitor_dir = str(config.get("population_monitor_dir", "")).strip()
         self.population_monitor_dir = Path(monitor_dir) if monitor_dir else None
         self.population_update_count = 0
-        self.coverage = None
-        if _as_bool(config.get("behavior_coverage", False)):
-            if (
-                not self.population_adversary or _as_bool(config.get("opponent_pool", False))
-                or not getattr(vecenv.driver_env, "behavior_coverage", False)
-            ):
-                raise pufferlib.APIUsageError("Behavior coverage requires live APEX drivers and matching Drive settings")
-            self.coverage = BehaviorCoverage(
-                weight=config.get("coverage_weight", 0.1), ema=config.get("coverage_ema", 0.05),
-                min_pairs=config.get("coverage_min_pairs", 32), stable_blocks=config.get("coverage_stable_blocks", 3),
-            )
         if self.population_adversary:
             if not self.mix_ppo or self.mix_ppo_sampling != "stratified":
                 raise pufferlib.APIUsageError(
@@ -564,8 +552,6 @@ class PuffeRL:
             "view_mu_mean": float(view.mean()),
             "view_bins": bins,
         }
-        if getattr(self, "coverage", None) is not None:
-            summary.update(self.coverage.metrics)
         with (directory / "updates.jsonl").open("a") as handle:
             handle.write(json.dumps(summary, sort_keys=True) + "\n")
 
@@ -626,9 +612,6 @@ class PuffeRL:
         advantage = raw_advantage - raw_advantage.mean()
         if raw_advantage.numel() > 1 and raw_advantage.std(unbiased=False) > 1e-8:
             advantage = advantage / raw_advantage.std(unbiased=False)
-        coverage = getattr(self, "coverage", None)
-        if coverage is not None:
-            bonus = torch.as_tensor(coverage.feedback(records), device=device)
 
         epochs = int(self.config.get("population_update_epochs", 4))
         minibatch_size = int(self.config.get("population_minibatch_size", 64))
@@ -646,9 +629,6 @@ class PuffeRL:
             records, raw_advantage, advantage, correlation,
             self.population_update_count,
         )
-        if coverage is not None:
-            # Keep the original V-G monitor and add the bounded coverage bonus to PPO only.
-            advantage = advantage + bonus
         losses, clipfracs = [], []
         optimizer_steps = 0
         for _ in range(epochs):
@@ -679,7 +659,6 @@ class PuffeRL:
 
         self._sync_population_policy()
         return self._population_diagnostics({
-            **(coverage.metrics if coverage is not None else {}),
             "population/policy_loss": float(sum(losses) / max(optimizer_steps, 1)),
             "population/challenge_mean": float(raw_advantage.mean()),
             "population/challenge_std": float(raw_advantage.std(unbiased=False)),
@@ -2137,9 +2116,6 @@ class PuffeRL:
                 state["main_cuda_rng"] = torch.cuda.get_rng_state(self.config["device"])
         if self.population_runtime is not None:
             state["main_population_state"] = self.population_runtime.state_dict()
-        if self.coverage is not None:
-            state["behavior_coverage"] = self.coverage.state_dict()
-            state["population_update_count"] = self.population_update_count
         if self.population_adversary:
             state.update({
                 "population_policy_state_dict": self.population_policy.state_dict(),
@@ -2729,11 +2705,6 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
             pufferl.global_step = trainer_state.get("global_step", 0)
             pufferl.epoch = trainer_state.get("update", 0)
             if pufferl.population_adversary and "population_policy_state_dict" in trainer_state:
-                if ("behavior_coverage" in trainer_state) != (pufferl.coverage is not None):
-                    raise ValueError("Population condition semantics differ on resume")
-                if pufferl.coverage is not None:
-                    pufferl.coverage.load_state_dict(trainer_state["behavior_coverage"])
-                    pufferl.population_update_count = trainer_state["population_update_count"]
                 pufferl.population_policy.load_state_dict(
                     trainer_state["population_policy_state_dict"]
                 )
@@ -3177,7 +3148,7 @@ def load_env(env_name, args):
     population_env_keys = (
         "population_adversary", "population_gamma", "population_episode_decay",
         "population_epsilon", "population_rho_min", "population_rho_max",
-        "population_std_start", "population_reward_mode", "behavior_coverage",
+        "population_std_start", "population_reward_mode",
     )
     if mode == "legacy" and _as_bool(args.get("train", {}).get("population_adversary", False)):
         for key in population_env_keys:
