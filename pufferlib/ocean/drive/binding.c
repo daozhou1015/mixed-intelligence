@@ -26,6 +26,7 @@ static PyObject* vec_free_snapshot(PyObject* self, PyObject* args);
 static PyObject* vec_get_ego_positions(PyObject* self, PyObject* args);
 static PyObject* vec_get_agent_log(PyObject* self, PyObject* args);
 static PyObject* vec_set_policy_log_ids(PyObject* self, PyObject* args);
+static PyObject* vec_label_traffic_interactions(PyObject* self, PyObject* args);
 static PyObject* vec_get_policy_logs(PyObject* self, PyObject* args);
 static PyObject* vec_add_reward_adjustments(PyObject* self, PyObject* args);
 static PyObject* vec_set_movement_mode(PyObject* self, PyObject* args);
@@ -49,6 +50,7 @@ static PyObject* compute_obs_external(PyObject* self, PyObject* args);
     {"vec_get_ego_positions", vec_get_ego_positions, METH_VARARGS, "Get ego agent positions for all environments"}, \
     {"vec_get_agent_log", vec_get_agent_log, METH_VARARGS, "Get per-agent logs for a specific agent"}, \
     {"vec_set_policy_log_ids", vec_set_policy_log_ids, METH_VARARGS, "Set stable policy ids used for per-policy logs"}, \
+    {"vec_label_traffic_interactions", vec_label_traffic_interactions, METH_VARARGS, "Label visible following for Traffic PPO sampling"}, \
     {"vec_get_policy_logs", vec_get_policy_logs, METH_VARARGS, "Get and reset per-policy logs"}, \
     {"vec_add_reward_adjustments", vec_add_reward_adjustments, METH_VARARGS, "Add Python reward shaping to episode logs"}, \
     {"vec_set_movement_mode", vec_set_movement_mode, METH_VARARGS, "Set movement mode for agents (0=dynamics, 1=IDM)"}, \
@@ -799,6 +801,18 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     env->max_obs_partners = MAX_OBS_PARTNERS;
     if (kwargs && PyDict_GetItemString(kwargs, "max_obs_partners")) {
         env->max_obs_partners = (int)unpack(kwargs, "max_obs_partners");
+    }
+    PyObject *observed = kwargs ? PyDict_GetItemString(kwargs, "traffic_observed_entities") : NULL;
+    if (observed && observed != Py_None) {
+        if (!PyArray_Check(observed) || !PyArray_ISCARRAY((PyArrayObject *)observed)
+            || PyArray_TYPE((PyArrayObject *)observed) != NPY_INT32
+            || PyArray_NDIM((PyArrayObject *)observed) != 2
+            || PyArray_DIM((PyArrayObject *)observed, 0) != max_agents
+            || PyArray_DIM((PyArrayObject *)observed, 1) != env->max_obs_partners) {
+            PyErr_SetString(PyExc_ValueError, "traffic_observed_entities has an invalid shape or dtype");
+            return -1;
+        }
+        env->traffic_observed_entities = PyArray_DATA((PyArrayObject *)observed);
     }
 
     // Optional: traffic mix fractions
@@ -1835,6 +1849,89 @@ static PyObject* vec_set_policy_log_ids(PyObject* self, PyObject* args) {
         offset += env->active_agent_count;
     }
     Py_DECREF(ids);
+    Py_RETURN_NONE;
+}
+
+static PyObject* vec_label_traffic_interactions(PyObject* self, PyObject* args) {
+    PyObject *handle, *output;
+    int traffic_policy;
+    float radius_min, radius_max, view_max;
+    if (!PyArg_ParseTuple(args, "OOifff", &handle, &output, &traffic_policy,
+                          &radius_min, &radius_max, &view_max)) return NULL;
+    VecEnv *vec = unpack_vecenv(args);
+    if (!vec) return NULL;
+    if (!PyArray_Check(output) || !PyArray_ISCARRAY((PyArrayObject *)output)
+        || PyArray_TYPE((PyArrayObject *)output) != NPY_INT32
+        || PyArray_NDIM((PyArrayObject *)output) != 2
+        || PyArray_DIM((PyArrayObject *)output, 1) != 4) {
+        PyErr_SetString(PyExc_ValueError, "expected contiguous int32 [agents, 4] traffic labels");
+        return NULL;
+    }
+    int32_t *labels = PyArray_DATA((PyArrayObject *)output);
+    npy_intp rows = PyArray_DIM((PyArrayObject *)output, 0);
+    npy_intp offset = 0;
+    memset(labels, 0, rows * 4 * sizeof(int32_t));
+    for (int e = 0; e < vec->num_envs; e++) {
+        Drive *env = vec->envs[e];
+        if (offset + env->active_agent_count > rows || !env->traffic_observed_entities
+            || !env->policy_log_ids || env->policy_log_count != 2
+            || traffic_policy < 0 || traffic_policy >= env->policy_log_count
+            || !env->behavior_conditioning) {
+            PyErr_SetString(PyExc_ValueError, "traffic labels require two behavior-conditioned MixPPO roles");
+            return NULL;
+        }
+        int ego_dim = (env->dynamics_model == JERK || env->emit_jerk_ego_obs)
+            ? EGO_FEATURES_JERK : EGO_FEATURES_CLASSIC;
+        int obs_size = ego_dim + PARTNER_FEATURES * env->max_obs_partners
+            + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS + 6
+            + (env->reward_conditioning ? CREWARD_FEATURES : 0)
+            + (env->include_global_state ? GLOBAL_STATE_FEATURES : 0);
+        for (int i = 0; i < env->active_agent_count; i++) {
+            // The first observation after a scene reset is a boundary for the three-frame label.
+            if (env->timestep == env->init_steps || env->policy_log_ids[i] != traffic_policy
+                || env->terminals[i] || env->truncations[i]) continue;
+            const float *obs = env->observations + i * obs_size;
+            int32_t *label = labels + 4 * (offset + i);
+            label[0] = env->map_id;
+            float radius = radius_min + 0.5f * (radius_max - radius_min) * (obs[obs_size - 2] + 1.0f);
+            float limit = (float)(M_PI / 720.0) * view_max * (obs[obs_size - 1] + 1.0f) + 1e-6f;
+            float nearest_focal = INFINITY;
+            float nearest_pressure = INFINITY;
+            const int32_t *observed = env->traffic_observed_entities + i * env->max_obs_partners;
+            for (int c = 0; c < env->max_obs_partners; c++) {
+                int entity = observed[c] - 1;
+                if (entity < 0) break;  // Remaining partner rows are padding.
+                const float *partner = obs + ego_dim + c * PARTNER_FEATURES;
+                if (partner[2] <= 0.0f) continue;
+                float x = 50.0f * partner[0], y = 50.0f * partner[1];
+                float dist_sq = x*x + y*y;
+                if (x <= 0.0f || fabsf(y) > 2.5f || partner[4] < 0.8660254f
+                    || dist_sq > 225.0f || dist_sq > radius*radius
+                    || fabsf(atan2f(y, x)) > limit) continue;
+                label[1] = 1;
+                if (env->entities[entity].stopped) continue;
+                int focal = 0;
+                for (int j = 0; j < env->active_agent_count; j++) {
+                    if (env->active_agent_indices[j] == entity) {
+                        focal = env->policy_log_ids[j] != traffic_policy;
+                        break;
+                    }
+                }
+                if (!focal) continue;
+                float gap = fmaxf(0.0f, x - 0.5f * MAX_VEH_LEN * (obs[4] + partner[3]));
+                if (gap < nearest_focal) {
+                    nearest_focal = gap;
+                    label[2] = entity + 1;
+                }
+                float closing = MAX_SPEED * (obs[2] - partner[6] * partner[4]);
+                if (closing > 0.2f && gap < 3.0f * closing && gap < nearest_pressure) {
+                    nearest_pressure = gap;
+                    label[3] = entity + 1;
+                }
+            }
+        }
+        offset += env->active_agent_count;
+    }
     Py_RETURN_NONE;
 }
 

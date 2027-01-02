@@ -90,6 +90,12 @@ class Serial:
             buf["policy_values"] if buf is not None and "policy_values" in buf
             else np.zeros(self.num_agents, dtype=np.float32)
         )
+        self.traffic_interaction_frames = None
+        if getattr(self.driver_env, "traffic_interaction_frames", None) is not None:
+            self.traffic_interaction_frames = (
+                buf["traffic_interaction_frames"] if buf is not None and "traffic_interaction_frames" in buf
+                else np.zeros((self.num_agents, 4), dtype=np.int32)
+            )
         if buf is not None and "population_policy_mean" in buf:
             self.population_policy_mean = buf["population_policy_mean"]
             self.population_policy_std = buf["population_policy_std"]
@@ -128,6 +134,8 @@ class Serial:
                                        if shared_population_policy
                                        else self.population_policy_std[i:i + 1]),
             )
+            if self.traffic_interaction_frames is not None:
+                buf_i["traffic_interaction_frames"] = self.traffic_interaction_frames[ptr:end]
             ptr = end
             seed_i = seed + i if seed is not None else None
             env = env_creators[i](*env_args[i], buf=buf_i, seed=seed_i, **env_kwargs[i])
@@ -144,6 +152,9 @@ class Serial:
 
     def set_policy_values(self, values):
         np.copyto(self.policy_values, np.asarray(values, dtype=np.float32))
+
+    def get_traffic_interaction_frames(self):
+        return self.traffic_interaction_frames
 
     def set_population_policy(self, mean, std):
         self.population_policy_mean[:] = np.asarray(mean, dtype=np.float32)
@@ -275,6 +286,10 @@ def _worker_process(
         population_policy_std=np.ndarray(num_workers, dtype=np.float32,
                                          buffer=shm["population_policy_std"])[worker_idx:worker_idx + 1],
     )
+    if "traffic_interaction_frames" in shm:
+        buf["traffic_interaction_frames"] = np.ndarray(
+            (*shape, 4), dtype=np.int32, buffer=shm["traffic_interaction_frames"]
+        )[worker_idx]
     buf["masks"][:] = True
 
     if reproducible:
@@ -434,6 +449,8 @@ class Multiprocessing:
             population_policy_std=RawArray("f", num_workers),
         )
         shape = (num_workers, agents_per_worker)
+        if getattr(driver_env, "traffic_interaction_frames", None) is not None:
+            self.shm["traffic_interaction_frames"] = RawArray("i", num_agents * 4)
         self.obs_batch_shape = (self.agents_per_batch, *obs_shape)
         self.atn_batch_shape = (self.workers_per_batch, agents_per_worker, *atn_shape)
         self.actions = np.ndarray((*shape, *atn_shape), dtype=atn_dtype, buffer=self.shm["actions"])
@@ -453,6 +470,10 @@ class Multiprocessing:
             population_policy_std=np.ndarray(num_workers, dtype=np.float32,
                                              buffer=self.shm["population_policy_std"]),
         )
+        if "traffic_interaction_frames" in self.shm:
+            self.buf["traffic_interaction_frames"] = np.ndarray(
+                (*shape, 4), dtype=np.int32, buffer=self.shm["traffic_interaction_frames"]
+            )
         self.buf["population_policy_mean"][:] = getattr(
             driver_env, "population_initial_mean", np.zeros(12, dtype=np.float32)
         )
@@ -613,6 +634,9 @@ class Multiprocessing:
     def set_policy_values(self, values):
         target = self.buf["policy_values"][self.w_slice]
         target[:] = np.asarray(values, dtype=np.float32).reshape(target.shape)
+
+    def get_traffic_interaction_frames(self):
+        return self.buf["traffic_interaction_frames"][self.w_slice].reshape(-1, 4)
 
     def set_population_mixture(self, probabilities, std, version):
         if self.reproducible:

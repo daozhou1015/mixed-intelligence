@@ -101,6 +101,7 @@ class Drive(pufferlib.PufferEnv):
         idm_random_velocity=False,  # If True, sample IDM velocity from {10,15,20,30} per agent
         policy_log_ids=None,    # Stable per-agent-slot policy ids for mix_ppo
         policy_log_count=0,
+        traffic_interaction_sampling=False,
         behavior_conditioning=False,  # Try1 six-dimensional behavior condition
         behavior_conditioned_policy_id=1,
         behavior_radius_max=50.0,  # Maximum sampled partner-perception radius in meters
@@ -416,6 +417,22 @@ class Drive(pufferlib.PufferEnv):
         self.behavior_conditions = np.zeros(
             (self.num_agents, self.behavior_condition_features), dtype=np.float32
         )
+        self.traffic_interaction_frames = None
+        self._traffic_observed_entities = None
+        if self._as_bool(traffic_interaction_sampling):
+            if not self.behavior_conditioning or self.policy_log_count != 2 or not self.policy_log_ids:
+                raise ValueError("Traffic interaction sampling requires two behavior-conditioned MixPPO roles")
+            if self.max_obs_partners <= 0:
+                raise ValueError("Traffic interaction sampling requires visible partner observations")
+            if not hasattr(binding, "vec_label_traffic_interactions"):
+                raise RuntimeError("Rebuild the Drive extension to enable Traffic interaction sampling")
+            self.traffic_interaction_frames = (
+                buf["traffic_interaction_frames"] if buf is not None and "traffic_interaction_frames" in buf
+                else np.zeros((self.num_agents, 4), dtype=np.int32)
+            )
+            self._traffic_observed_entities = np.zeros(
+                (self.num_agents, self.max_obs_partners), dtype=np.int32
+            )
         self._behavior_rng = np.random.default_rng(self._behavior_seed)
         self._behavior_done = np.zeros(self.num_agents, dtype=bool)
         self._initialize_population_window()
@@ -476,6 +493,7 @@ class Drive(pufferlib.PufferEnv):
                 max_obs_partners=self.max_obs_partners,
                 reward_components=self.reward_components[cur:nxt],
                 reward_components_raw=self.reward_components_raw[cur:nxt],
+                traffic_observed_entities=self._traffic_entity_slice(cur, nxt),
                 **self._extra_c_kwargs(),
             )
             env_ids.append(env_id)
@@ -496,6 +514,7 @@ class Drive(pufferlib.PufferEnv):
             self._sample_population_window()
             self._sample_behavior_conditions()
             self._write_behavior_conditions()
+        self._update_traffic_interaction_frames()
         return self.observations, []
 
     @staticmethod
@@ -511,6 +530,24 @@ class Drive(pufferlib.PufferEnv):
         if isinstance(policy_log_ids, str):
             return [int(value.strip()) for value in policy_log_ids.split(",") if value.strip()]
         return [int(value) for value in policy_log_ids]
+
+    def _traffic_entity_slice(self, start, stop):
+        if self._traffic_observed_entities is not None:
+            return self._traffic_observed_entities[start:stop]
+        return None
+
+    def _update_traffic_interaction_frames(self):
+        if self.traffic_interaction_frames is not None:
+            discrete = self.behavior_radius_sampling == "discrete_caps"
+            min_radius, max_radius = (0.0, self.behavior_radius_max) if discrete else (20.0, 50.0)
+            binding.vec_label_traffic_interactions(
+                self.c_envs, self.traffic_interaction_frames,
+                self.behavior_conditioned_policy_id, min_radius,
+                max_radius, self.behavior_view_angle_max,
+            )
+
+    def get_traffic_interaction_frames(self):
+        return self.traffic_interaction_frames
 
     def _expanded_policy_log_ids(self):
         if not self.policy_log_ids:
@@ -888,6 +925,7 @@ class Drive(pufferlib.PufferEnv):
                 max_obs_partners=self.max_obs_partners,
                 reward_components=self.reward_components[cur:nxt],
                 reward_components_raw=self.reward_components_raw[cur:nxt],
+                traffic_observed_entities=self._traffic_entity_slice(cur, nxt),
                 **self._extra_c_kwargs(),
             )
             env_ids.append(env_id)
@@ -959,6 +997,7 @@ class Drive(pufferlib.PufferEnv):
             # population adversary is disabled.
             if not self.population_adversary and at_window_boundary:
                 self.truncations[:] = 1.0
+        self._update_traffic_interaction_frames()
         return (self.observations, self.rewards, self.terminals, self.truncations, info)
 
     # User-facing creward fields. `delta_goal` defaults to 0 (sentinel meaning

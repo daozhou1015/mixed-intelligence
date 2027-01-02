@@ -55,6 +55,8 @@ from pufferlib.policy_mix import (
     parse_policy_mix,
 )
 from pufferlib.policy_sampling import (
+    TrafficInteractionSampler,
+    TrafficSamplingAudit,
     build_policy_segment_pools,
     parse_stratified_policy_specs,
     resolve_policy_update_steps,
@@ -412,6 +414,24 @@ class PuffeRL:
             else:
                 self.agent_policy_ids = assign_policy_ids(total_agents, fractions, device=device)
             self.segment_policy_ids = torch.zeros(segments, dtype=torch.long, device=device)
+
+        self.traffic_interaction_frames = None
+        if _as_bool(config.get("mix_ppo_traffic_interaction_sampling", False)):
+            driver = vecenv.driver_env
+            if (self.mix_ppo_sampling != "stratified" or len(self.policies) != 2 or horizon < 3
+                    or getattr(driver, "traffic_interaction_frames", None) is None
+                    or not hasattr(vecenv, "get_traffic_interaction_frames")):
+                raise pufferlib.APIUsageError(
+                    "Traffic interaction sampling requires two stratified Drive policies and a horizon of at least 3"
+                )
+            self.traffic_policy_id = driver.behavior_conditioned_policy_id
+            if self.traffic_policy_id not in (0, 1) or not self.policy_trainable[self.traffic_policy_id]:
+                raise pufferlib.APIUsageError("Traffic interaction sampling requires a trainable Traffic policy")
+            self.traffic_interaction_frames = np.zeros((segments, horizon, 4), dtype=np.int32)
+            rank = int(os.environ.get("RANK", 0))
+            self.traffic_sampling_rng = torch.Generator(device=self.values.device)
+            self.traffic_sampling_rng.manual_seed(int(config["seed"]) + 13007 + rank)
+            self.traffic_sampling_audit = TrafficSamplingAudit()
 
         # Dashboard
         self.model_size = sum(p.numel() for p in self.policies.parameters() if p.requires_grad)
@@ -925,6 +945,11 @@ class PuffeRL:
                 if self.mix_ppo:
                     self.segment_policy_ids[batch_rows] = self.agent_policy_ids[env_id]
 
+                if self.traffic_interaction_frames is not None:
+                    frames = self.traffic_interaction_frames[batch_rows, l]
+                    frames[:] = self.vecenv.get_traffic_interaction_frames()
+                    frames[~mask] = 0
+
                 # Mark opponent segments for advantage masking
                 if _opp_pool_active:
                     self.opponent_segments[batch_rows] = self._opp_mask[env_id]
@@ -1343,6 +1368,14 @@ class PuffeRL:
         ]
         priority_mass = [0.0] * len(self.policies)
         advantages = torch.zeros_like(self.terminals)
+        traffic_sampler = None
+        if self.traffic_interaction_frames is not None:
+            traffic_pool = pools[self.traffic_policy_id]
+            traffic_batch = self.stratified_policy_specs[self.traffic_policy_id].minibatch_size // horizon
+            traffic_sampler = TrafficInteractionSampler(
+                self.traffic_interaction_frames[traffic_pool.cpu().numpy()], traffic_batch,
+                self.values.device, self.traffic_sampling_rng,
+            )
 
         for update_idx in range(max_updates):
             profile("train_misc", epoch, nest=True)
@@ -1418,12 +1451,6 @@ class PuffeRL:
                         1.0 / pool.numel(),
                         device=device,
                     )
-                    local_choice = torch.multinomial(
-                        local_probs, minibatch_segments
-                    )
-                    mb_prio = torch.ones(
-                        minibatch_segments, 1, device=device
-                    )
                 else:
                     pool_adv = masked_advantages[pool].abs().sum(axis=1)
                     pool_valid_steps = (~invalid_mask[pool]).sum(axis=1) + 1e-6
@@ -1434,9 +1461,12 @@ class PuffeRL:
                     local_probs = (local_weights + 1e-6) / (
                         local_weights.sum() + 1e-6
                     )
-                    local_choice = torch.multinomial(
-                        local_probs, minibatch_segments
-                    )
+                local_choice = torch.multinomial(local_probs, minibatch_segments)
+                if traffic_sampler is not None and policy_idx == self.traffic_policy_id:
+                    local_choice = traffic_sampler.select(local_probs, local_choice)
+                if self._adv_filter_enabled:
+                    mb_prio = torch.ones(minibatch_segments, 1, device=device)
+                else:
                     mb_prio = (
                         pool.numel() * local_probs[local_choice, None]
                     ) ** -anneal_beta
@@ -1531,6 +1561,16 @@ class PuffeRL:
             self.stratified_last_stats[policy_idx] = stats
             for key, value in stats.items():
                 losses[f"policy_{policy_idx}/stratified_{key}"] = value
+
+        if traffic_sampler is not None:
+            metrics, focal_gains, pressure_repeats = traffic_sampler.diagnostics()
+            losses.update({f"traffic_sampling/{key}": value for key, value in metrics.items()})
+            report = self.traffic_sampling_audit.add(metrics, focal_gains, pressure_repeats)
+            if report is not None:
+                print("[Traffic sampling audit] " + json.dumps({
+                    "epoch": epoch + 1, "step": self.global_step,
+                    "rank": int(os.environ.get("RANK", 0)), **report,
+                }), flush=True)
 
         profile("train_misc", epoch)
         if config["anneal_lr"]:
@@ -2628,7 +2668,7 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         torch.cuda.set_device(local_rank)
         os.environ["CUDA_VISIBLE_DEVICES"] = str(local_rank)
 
-    vecenv = vecenv or load_env(env_name, args)
+    vecenv = vecenv or load_env(env_name, args, training=True)
     policy = policy or load_policy(args, vecenv, env_name)
     if _as_bool(args["train"].get("mix_ppo", False)):
         if isinstance(policy, (list, tuple, torch.nn.ModuleList)):
@@ -3129,7 +3169,7 @@ def autotune(args=None, env_name=None, vecenv=None, policy=None):
     pufferlib.vector.autotune(make_env, batch_size=args["train"]["env_batch_size"])
 
 
-def load_env(env_name, args):
+def load_env(env_name, args, *, training=False):
     package = args["package"]
     module_name = "pufferlib.ocean" if package == "ocean" else f"pufferlib.environments.{package}"
     env_module = importlib.import_module(module_name)
@@ -3165,6 +3205,10 @@ def load_env(env_name, args):
         env_kwargs["policy_log_ids"] = local_policy_ids
         env_kwargs["policy_log_count"] = len(fractions)
         args["train"]["mix_ppo_local_policy_ids"] = local_policy_ids
+    if training and _as_bool(args.get("train", {}).get("mix_ppo_traffic_interaction_sampling", False)):
+        if package != "ocean" or env_name != "puffer_drive":
+            raise pufferlib.APIUsageError("Traffic interaction sampling requires puffer_drive")
+        env_kwargs["traffic_interaction_sampling"] = True
     vec_args = dict(args["vec"])
     if reproducibility:
         vec_args["reproducible"] = True

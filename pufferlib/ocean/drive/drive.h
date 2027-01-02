@@ -403,6 +403,7 @@ struct Drive {
     Log *logs;
     Log *policy_logs;
     int *policy_log_ids;
+    int32_t *traffic_observed_entities;  // Optional training-only entity IDs for partner observations
     int policy_log_count;
     int num_agents;
     int active_agent_count;
@@ -2245,6 +2246,10 @@ void compute_observations(Drive *env) {
     int behavior_dim = env->behavior_conditioning ? 6 : 0;
     int max_obs = ego_dim + PARTNER_FEATURES * env->max_obs_partners + ROAD_FEATURES * MAX_ROAD_SEGMENT_OBSERVATIONS + creward_dim + behavior_dim + extra;
     memset(env->observations, 0, max_obs * env->active_agent_count * sizeof(float));
+    if (env->traffic_observed_entities) {
+        memset(env->traffic_observed_entities, 0,
+               (size_t)env->active_agent_count * env->max_obs_partners * sizeof(int32_t));
+    }
     float (*observations)[max_obs] = (float (*)[max_obs])env->observations;
     for (int i = 0; i < env->active_agent_count; i++) {
         float *obs = &observations[i][0];
@@ -2354,6 +2359,9 @@ void compute_observations(Drive *env) {
             float other_signed_speed = copysignf(other_speed_magnitude, other_v_dot_heading);
             obs[obs_idx + 6] = other_signed_speed / MAX_SPEED;
             obs[obs_idx + 7] = (float)other_entity->type;
+            if (env->traffic_observed_entities) {
+                env->traffic_observed_entities[i * env->max_obs_partners + c] = candidates[c].index + 1;
+            }
             cars_seen++;
             obs_idx += PARTNER_FEATURES;
         }

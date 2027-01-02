@@ -8,9 +8,12 @@ from pufferlib.ocean.drive.drive import Drive
 from pufferlib.ocean.torch import DriveBehaviorConditioned
 from pufferlib.policy_mix import assign_policy_ids, parse_policy_mix
 from pufferlib.policy_sampling import (
+    TrafficInteractionSampler,
+    TrafficSamplingAudit,
     build_policy_segment_pools,
     parse_stratified_policy_specs,
     resolve_policy_update_steps,
+    traffic_interaction_labels,
 )
 from pufferlib.population_adversary import (
     GaussianPopulationPolicy,
@@ -62,6 +65,66 @@ def test_stratified_pools_keep_policy_segments_disjoint():
     assert resolve_policy_update_steps(
         specs, pools, horizon=32, update_epochs=1, trainable=[True, True]
     ) == [2, 2]
+
+
+def test_traffic_labels_require_same_map_and_same_focal_over_three_frames():
+    frames = np.array(
+        [
+            [[8, 1, 4, 4], [8, 1, 4, 4], [8, 1, 4, 4]],
+            [[8, 1, 4, 4], [8, 1, 7, 7], [8, 1, 4, 4]],
+            [[8, 1, 4, 4], [8, 1, 4, 4], [9, 1, 4, 4]],
+            [[8, 1, 4, 4], [0, 0, 0, 0], [8, 1, 4, 4]],
+        ],
+        dtype=np.int32,
+    )
+    follow, focal, pressure = traffic_interaction_labels(frames)
+    assert follow.tolist() == [True, True, False, False]
+    assert focal.tolist() == [8, -1, -1, -1]
+    assert pressure.tolist() == [8, -1, -1, -1]
+
+
+def test_traffic_sampler_covers_fresh_rows_and_caps_pressure_reuse():
+    frames = np.zeros((32, 4, 4), dtype=np.int32)
+    frames[0] = [8, 1, 2, 2]
+    frames[1] = [9, 1, 3, 3]
+    frames[2] = [9, 1, 4, 0]
+    frames[3] = [9, 1, 0, 0]
+    probs = torch.ones(32)
+    control = torch.arange(4, 14)
+    sampler = TrafficInteractionSampler(frames, 10, "cpu", torch.Generator().manual_seed(7))
+    for _ in range(10):
+        selected = sampler.select(probs, control)
+        assert len(selected) == selected.unique().numel() == 10
+        assert (selected < 4).sum() <= 1
+    assert sampler.counts[:4].tolist() == [2, 2, 1, 1]
+    metrics, gains, repeats = sampler.diagnostics()
+    assert metrics["pressure_draws"] == 4
+    assert metrics["ordinary_following_repeats"] == 0
+    assert metrics["unique_focal_sequences"] == 3
+    assert metrics["control_unique_focal_sequences"] == 0
+    assert gains == {8: 1, 9: 2}
+    assert repeats == {8: 1, 9: 1}
+
+    original = TrafficInteractionSampler(
+        np.zeros_like(frames), 10, "cpu", torch.Generator().manual_seed(7)
+    )
+    assert original.select(probs, control) is control
+    assert torch.equal(original.counts, original.control_counts)
+
+
+def test_traffic_sampling_audit_rejects_repeats_concentrated_on_one_map():
+    from collections import Counter
+
+    metrics = {"unique_focal_sequences": 9, "control_unique_focal_sequences": 6}
+    audit = TrafficSamplingAudit(window=2)
+    assert audit.add(metrics, Counter({8: 2}), Counter({8: 2})) is None
+    report = audit.add(metrics, Counter({9: 1}), Counter({8: 1}))
+    assert report["maps_with_focal_coverage_gain"] == 2
+    assert report["recommendation"] == "stop"
+
+    audit = TrafficSamplingAudit(window=2)
+    assert audit.add(metrics, Counter({8: 2}), Counter({8: 2})) is None
+    assert audit.add(metrics, Counter({9: 1}), Counter({9: 2}))["recommendation"] == "continue"
 
 
 def test_behavior_policy_masks_partner_by_radius_and_view_angle():
@@ -274,6 +337,30 @@ def test_population_reward_mode_reaches_environment(monkeypatch):
     }
     assert load_env("puffer_drive", args) is sentinel
     assert captured["population_reward_mode"] == "first_episode"
+
+
+def test_traffic_interaction_frames_are_only_enabled_for_training(monkeypatch):
+    from pufferlib.pufferl import load_env
+    import pufferlib.vector
+
+    def capture(make_env, *, env_kwargs, **vec_kwargs):
+        return env_kwargs
+
+    monkeypatch.setattr(pufferlib.vector, "make", capture)
+    args = {
+        "package": "ocean",
+        "env": {"behavior_conditioning": True, "num_agents": 4},
+        "vec": {},
+        "train": {
+            "mix_ppo": True,
+            "mix_ppo_policy_mix": "simple:0.5,conditioned:0.5",
+            "mix_ppo_traffic_interaction_sampling": True,
+        },
+    }
+    assert load_env("puffer_drive", args, training=True)["traffic_interaction_sampling"]
+    assert "traffic_interaction_sampling" not in load_env("puffer_drive", args)
+    args["train"]["mix_ppo_traffic_interaction_sampling"] = False
+    assert "traffic_interaction_sampling" not in load_env("puffer_drive", args, training=True)
 
 
 def _population_test_trainer(chunk_size=64, target_kl=0.03):
